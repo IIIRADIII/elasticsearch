@@ -31,6 +31,7 @@ public class BranchingStep extends ClusterStateActionStep {
     private final StepKey nextStepKeyOnFalse;
     private final StepKey nextStepKeyOnTrue;
     private final BiPredicate<Index, ProjectMetadata> predicate;
+    private final BiPredicate<Index, ProjectState> projectStatePredicate;
     private final SetOnce<Boolean> predicateValue;
 
     /**
@@ -48,12 +49,47 @@ public class BranchingStep extends ClusterStateActionStep {
         StepKey nextStepKeyOnTrue,
         BiPredicate<Index, ProjectMetadata> predicate
     ) {
+        this(
+            key,
+            nextStepKeyOnFalse,
+            nextStepKeyOnTrue,
+            predicate,
+            (index, projectState) -> predicate.test(index, projectState.metadata())
+        );
+    }
+
+    private BranchingStep(
+        StepKey key,
+        StepKey nextStepKeyOnFalse,
+        StepKey nextStepKeyOnTrue,
+        BiPredicate<Index, ProjectMetadata> predicate,
+        BiPredicate<Index, ProjectState> projectStatePredicate
+    ) {
         // super.nextStepKey is set to null since it is not used by this step
         super(key, null);
         this.nextStepKeyOnFalse = nextStepKeyOnFalse;
         this.nextStepKeyOnTrue = nextStepKeyOnTrue;
         this.predicate = predicate;
+        this.projectStatePredicate = projectStatePredicate;
         this.predicateValue = new SetOnce<>();
+    }
+
+    /**
+     * Creates a {@link BranchingStep} whose predicate can see the whole {@link ProjectState}, including the routing table, for
+     * decisions that depend on shard allocation and not only on index metadata.
+     *
+     * @param key                the step's key
+     * @param nextStepKeyOnFalse the key of the step to run if predicate returns false
+     * @param nextStepKeyOnTrue  the key of the step to run if predicate returns true
+     * @param predicate          the condition to check when deciding which step to run next
+     */
+    public static BranchingStep withProjectState(
+        StepKey key,
+        StepKey nextStepKeyOnFalse,
+        StepKey nextStepKeyOnTrue,
+        BiPredicate<Index, ProjectState> predicate
+    ) {
+        return new BranchingStep(key, nextStepKeyOnFalse, nextStepKeyOnTrue, null, predicate);
     }
 
     @Override
@@ -69,7 +105,7 @@ public class BranchingStep extends ClusterStateActionStep {
             logger.debug("[{}] lifecycle action for index [{}] executed but index no longer exists", getKey().action(), index.getName());
             return projectState;
         }
-        predicateValue.set(predicate.test(index, projectState.metadata()));
+        predicateValue.set(projectStatePredicate.test(index, projectState));
         return projectState;
     }
 
@@ -104,8 +140,18 @@ public class BranchingStep extends ClusterStateActionStep {
         return nextStepKeyOnTrue;
     }
 
+    /**
+     * @return the metadata-only predicate, or {@code null} if this step was created with {@link #withProjectState}
+     */
     public final BiPredicate<Index, ProjectMetadata> getPredicate() {
         return predicate;
+    }
+
+    /**
+     * @return the predicate evaluated against the whole project state
+     */
+    public final BiPredicate<Index, ProjectState> getProjectStatePredicate() {
+        return projectStatePredicate;
     }
 
     @Override

@@ -11,16 +11,19 @@ import org.apache.logging.log4j.Logger;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.admin.indices.shrink.ResizeType;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.health.ClusterHealthStatus;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.LifecycleExecutionState;
+import org.elasticsearch.cluster.routing.IndexRoutingTable;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.license.LicenseUtils;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
@@ -76,6 +79,7 @@ public class SearchableSnapshotAction implements LifecycleAction {
     public static final String CONDITIONAL_SKIP_GENERATE_AND_CLEAN = BranchingStep.NAME + "-check-existing-snapshot";
     public static final String CONDITIONAL_SKIP_CLONE_STEP = BranchingStep.NAME + "-skip-clone-check";
     public static final String WAIT_FOR_CLONED_INDEX_GREEN = WaitForIndexColorStep.NAME + "-cloned-index";
+    public static final String CONDITIONAL_RECLONE_IF_CLONE_LOST = BranchingStep.NAME + "-check-cloned-index-before-snapshot";
     public static final String CONDITIONAL_DATASTREAM_CHECK_KEY = BranchingStep.NAME + "-on-datastream-check";
     public static final String CONDITIONAL_DELETE_FORCE_MERGED_INDEX_KEY = BranchingStep.NAME + "-delete-force-merged-index";
     public static final String DELETE_FORCE_MERGED_INDEX_KEY = DeleteStep.NAME + "-force-merged-index";
@@ -229,6 +233,7 @@ public class SearchableSnapshotAction implements LifecycleAction {
         StepKey generateCloneIndexNameKey = new StepKey(phase, NAME, GenerateUniqueIndexNameStep.NAME);
         StepKey cloneIndexKey = new StepKey(phase, NAME, ResizeIndexStep.CLONE);
         StepKey waitForClonedIndexGreenKey = new StepKey(phase, NAME, WAIT_FOR_CLONED_INDEX_GREEN);
+        StepKey checkClonedIndexBeforeSnapshotKey = new StepKey(phase, NAME, CONDITIONAL_RECLONE_IF_CLONE_LOST);
         StepKey forceMergeStepKey = new StepKey(phase, NAME, ForceMergeStep.NAME);
         StepKey waitForSegmentCountKey = new StepKey(phase, NAME, SegmentCountStep.NAME);
 
@@ -468,7 +473,22 @@ public class SearchableSnapshotAction implements LifecycleAction {
             snapshotRepository,
             FORCE_MERGE_CLONE_INDEX_NAME_FALLBACK_SUPPLIER
         );
-        CleanupSnapshotStep cleanupSnapshotStep = new CleanupSnapshotStep(cleanSnapshotKey, createSnapshotKey, client);
+        final boolean forceMergeOnClone = forceMergeIndex && shouldForceMergeOnClone();
+        CleanupSnapshotStep cleanupSnapshotStep = new CleanupSnapshotStep(
+            cleanSnapshotKey,
+            forceMergeOnClone ? checkClonedIndexBeforeSnapshotKey : createSnapshotKey,
+            client
+        );
+        // The cloned index has no replicas and is only checked for health once, before the force-merge. If a node holding one of
+        // its shards leaves after that check, the clone cannot become available again, and every snapshot of it would be incomplete.
+        // Check the clone right before each snapshot attempt, and if a primary is missing, go back to delete the clone and clone the
+        // index again from the source, which still has its replicas.
+        BranchingStep checkClonedIndexBeforeSnapshotStep = BranchingStep.withProjectState(
+            checkClonedIndexBeforeSnapshotKey,
+            createSnapshotKey,
+            cleanupClonedIndexKey,
+            (index, projectState) -> isForceMergeCloneLost(index, projectState)
+        );
         CreateSnapshotStep createSnapshotStep = new CreateSnapshotStep(createSnapshotKey, waitForDataTierKey, cleanSnapshotKey, client);
 
         MountSearchableSnapshotRequest.Storage storageType = getConcreteStorageType(mountSnapshotKey);
@@ -583,6 +603,9 @@ public class SearchableSnapshotAction implements LifecycleAction {
         }
         steps.add(generateSnapshotNameStep);
         steps.add(cleanupSnapshotStep);
+        if (forceMergeOnClone) {
+            steps.add(checkClonedIndexBeforeSnapshotStep);
+        }
         steps.add(createSnapshotStep);
         steps.add(waitForDataTierStep);
         steps.add(mountSnapshotStep);
@@ -622,6 +645,40 @@ public class SearchableSnapshotAction implements LifecycleAction {
         } else {
             return MountSearchableSnapshotRequest.Storage.FULL_COPY;
         }
+    }
+
+    /**
+     * Returns true if ILM created a force-merge clone for this index and that clone can no longer be snapshotted in full: it was
+     * deleted, or at least one of its primary shards is not active. A clone has no replicas, so a primary lost with its node never
+     * comes back on its own.
+     */
+    static boolean isForceMergeCloneLost(Index index, ProjectState projectState) {
+        IndexMetadata indexMetadata = projectState.metadata().index(index);
+        assert indexMetadata != null : "index " + index.getName() + " must exist in the cluster state";
+        String cloneIndexName = indexMetadata.getLifecycleExecutionState().forceMergeCloneIndexName();
+        if (cloneIndexName == null) {
+            // the index had no replicas, so it was force-merged in place and there is no clone to check
+            return false;
+        }
+        IndexMetadata cloneIndexMetadata = projectState.metadata().index(cloneIndexName);
+        if (cloneIndexMetadata == null) {
+            logger.warn(
+                "force-merged clone [{}] of index [{}] no longer exists, cloning the index again before taking the snapshot",
+                cloneIndexName,
+                index.getName()
+            );
+            return true;
+        }
+        IndexRoutingTable cloneRoutingTable = projectState.routingTable().index(cloneIndexMetadata.getIndex());
+        if (cloneRoutingTable == null || cloneRoutingTable.allPrimaryShardsActive() == false) {
+            logger.warn(
+                "force-merged clone [{}] of index [{}] has inactive primary shards, cloning the index again before taking the snapshot",
+                cloneIndexName,
+                index.getName()
+            );
+            return true;
+        }
+        return false;
     }
 
     /**

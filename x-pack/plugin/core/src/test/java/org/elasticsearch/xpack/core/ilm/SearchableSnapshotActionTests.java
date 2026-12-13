@@ -7,18 +7,30 @@
 package org.elasticsearch.xpack.core.ilm;
 
 import org.elasticsearch.action.admin.indices.shrink.ResizeType;
+import org.elasticsearch.cluster.ClusterName;
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.LifecycleExecutionState;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.routing.IndexRoutingTable;
+import org.elasticsearch.cluster.routing.RoutingTable;
+import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
+import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.cluster.routing.allocation.DataTier;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xpack.core.ilm.Step.StepKey;
 import org.elasticsearch.xpack.core.searchablesnapshots.MountSearchableSnapshotRequest;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.stream.Stream;
 
@@ -57,7 +69,8 @@ public class SearchableSnapshotActionTests extends AbstractActionTestCase<Search
             }
         }
         CreateSnapshotStep createSnapshotStep = (CreateSnapshotStep) steps.get(index);
-        assertThat(createSnapshotStep.getNextKeyOnIncomplete(), is(expectedSteps.get(index - 1)));
+        assertThat(createSnapshotStep.getNextKeyOnIncomplete(), is(new StepKey(phase, NAME, CleanupSnapshotStep.NAME)));
+        validateCloneCheckBeforeSnapshot(phase, action.isForceMergeIndex(), action.isForceMergeOnClone(), steps);
         validateWaitForDataTierStep(phase, steps, index + 1, index + 2);
         validateForceMergeClone(action.isForceMergeIndex(), action.isForceMergeOnClone(), steps);
     }
@@ -89,6 +102,105 @@ public class SearchableSnapshotActionTests extends AbstractActionTestCase<Search
             .build();
         Settings cloneIndexSettings = cloneStep.getTargetIndexSettingsSupplier().apply(indexMetadata);
         assertThat(cloneIndexSettings.getAsInt(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, -1), is(0));
+    }
+
+    /**
+     * When force-merging on a clone, the snapshot cleanup step must lead to the clone check, which either goes on to the snapshot or
+     * back to deleting the clone and cloning again. Without a clone, the cleanup step goes straight to the snapshot.
+     */
+    private void validateCloneCheckBeforeSnapshot(String phase, boolean isForceMergeIndex, Boolean isForceMergeOnClone, List<Step> steps) {
+        StepKey createSnapshotKey = new StepKey(phase, NAME, CreateSnapshotStep.NAME);
+        StepKey checkCloneKey = new StepKey(phase, NAME, SearchableSnapshotAction.CONDITIONAL_RECLONE_IF_CLONE_LOST);
+        CleanupSnapshotStep cleanupSnapshotStep = (CleanupSnapshotStep) steps.stream()
+            .filter(step -> step instanceof CleanupSnapshotStep)
+            .findFirst()
+            .orElseThrow();
+        boolean forceMergeOnClone = isForceMergeIndex && (isForceMergeOnClone == null || isForceMergeOnClone);
+        if (forceMergeOnClone == false) {
+            assertThat(cleanupSnapshotStep.getNextStepKey(), is(createSnapshotKey));
+            return;
+        }
+        assertThat(cleanupSnapshotStep.getNextStepKey(), is(checkCloneKey));
+        BranchingStep checkCloneStep = (BranchingStep) steps.stream()
+            .filter(step -> step.getKey().equals(checkCloneKey))
+            .findFirst()
+            .orElseThrow();
+        assertThat(checkCloneStep.getNextStepKeyOnFalse(), is(createSnapshotKey));
+        assertThat(checkCloneStep.getNextStepKeyOnTrue(), is(new StepKey(phase, NAME, CleanupGeneratedIndexStep.NAME)));
+    }
+
+    public void testForceMergeCloneNotLostWithoutClone() {
+        IndexMetadata source = sourceIndex(null);
+        ProjectState state = projectState(List.of(source), List.of());
+        assertThat(SearchableSnapshotAction.isForceMergeCloneLost(source.getIndex(), state), is(false));
+    }
+
+    public void testForceMergeCloneLostWhenCloneDeleted() {
+        IndexMetadata source = sourceIndex("fm-clone-abcd-" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT));
+        ProjectState state = projectState(List.of(source), List.of());
+        assertThat(SearchableSnapshotAction.isForceMergeCloneLost(source.getIndex(), state), is(true));
+    }
+
+    public void testForceMergeCloneLostWhenPrimaryUnassigned() {
+        IndexMetadata clone = cloneIndex();
+        IndexMetadata source = sourceIndex(clone.getIndex().getName());
+        ShardRouting unassignedPrimary = TestShardRouting.newShardRouting(
+            new ShardId(clone.getIndex(), 0),
+            null,
+            true,
+            ShardRoutingState.UNASSIGNED
+        );
+        ProjectState state = projectState(List.of(source, clone), List.of(unassignedPrimary));
+        assertThat(SearchableSnapshotAction.isForceMergeCloneLost(source.getIndex(), state), is(true));
+    }
+
+    public void testForceMergeCloneNotLostWhenPrimaryStarted() {
+        IndexMetadata clone = cloneIndex();
+        IndexMetadata source = sourceIndex(clone.getIndex().getName());
+        ShardRouting startedPrimary = TestShardRouting.newShardRouting(
+            new ShardId(clone.getIndex(), 0),
+            "node-1",
+            true,
+            ShardRoutingState.STARTED
+        );
+        ProjectState state = projectState(List.of(source, clone), List.of(startedPrimary));
+        assertThat(SearchableSnapshotAction.isForceMergeCloneLost(source.getIndex(), state), is(false));
+    }
+
+    private static IndexMetadata sourceIndex(String forceMergeCloneIndexName) {
+        LifecycleExecutionState.Builder lifecycleState = LifecycleExecutionState.builder();
+        if (forceMergeCloneIndexName != null) {
+            lifecycleState.setForceMergeCloneIndexName(forceMergeCloneIndexName);
+        }
+        return IndexMetadata.builder(randomAlphaOfLength(10).toLowerCase(Locale.ROOT))
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(1)
+            .numberOfReplicas(1)
+            .putCustom(LifecycleExecutionState.ILM_CUSTOM_METADATA_KEY, lifecycleState.build().asMap())
+            .build();
+    }
+
+    private static IndexMetadata cloneIndex() {
+        return IndexMetadata.builder("fm-clone-abcd-" + randomAlphaOfLength(10).toLowerCase(Locale.ROOT))
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+    }
+
+    private static ProjectState projectState(List<IndexMetadata> indices, List<ShardRouting> shards) {
+        ProjectMetadata.Builder projectBuilder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        indices.forEach(indexMetadata -> projectBuilder.put(indexMetadata, false));
+        ProjectMetadata project = projectBuilder.build();
+        RoutingTable.Builder routingTable = RoutingTable.builder();
+        for (ShardRouting shard : shards) {
+            routingTable.add(IndexRoutingTable.builder(shard.index()).addShard(shard));
+        }
+        return ClusterState.builder(ClusterName.DEFAULT)
+            .putProjectMetadata(project)
+            .putRoutingTable(project.id(), routingTable.build())
+            .build()
+            .projectState(project.id());
     }
 
     public void testPrefixAndStorageTypeDefaults() {
@@ -165,6 +277,7 @@ public class SearchableSnapshotActionTests extends AbstractActionTestCase<Search
             forceMergeIndex ? new StepKey(phase, NAME, SegmentCountStep.NAME) : null,
             new StepKey(phase, NAME, GenerateSnapshotNameStep.NAME),
             new StepKey(phase, NAME, CleanupSnapshotStep.NAME),
+            shouldForceMergeOnClone ? new StepKey(phase, NAME, SearchableSnapshotAction.CONDITIONAL_RECLONE_IF_CLONE_LOST) : null,
             new StepKey(phase, NAME, CreateSnapshotStep.NAME),
             new StepKey(phase, NAME, WaitForDataTierStep.NAME),
             new StepKey(phase, NAME, MountSnapshotStep.NAME),
